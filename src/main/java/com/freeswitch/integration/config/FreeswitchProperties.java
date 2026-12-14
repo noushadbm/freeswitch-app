@@ -10,6 +10,7 @@ public class FreeswitchProperties {
     private Esl esl = new Esl();
     private Sip sip = new Sip();
     private Audio audio = new Audio();
+    private Inbound inbound = new Inbound();
 
     public Esl getEsl() { return esl; }
     public void setEsl(Esl esl) { this.esl = esl; }
@@ -17,6 +18,8 @@ public class FreeswitchProperties {
     public void setSip(Sip sip) { this.sip = sip; }
     public Audio getAudio() { return audio; }
     public void setAudio(Audio audio) { this.audio = audio; }
+    public Inbound getInbound() { return inbound; }
+    public void setInbound(Inbound inbound) { this.inbound = inbound; }
 
     public static class Esl {
         private String host = "192.168.1.100";
@@ -61,5 +64,34 @@ public class FreeswitchProperties {
         public void setSampleRate(int sampleRate) { this.sampleRate = sampleRate; }
         public int getChannels() { return channels; }
         public void setChannels(int channels) { this.channels = channels; }
+    }
+
+    /**
+     * Settings for calls coming IN from a softphone (e.g. Zoiper) to an
+     * extension on FreeSWITCH.
+     */
+    public static class Inbound {
+        /**
+         * Comma separated destination extensions treated as inbound calls
+         * (e.g. "5000,5001"). Blank means: handle every inbound call.
+         */
+        private String extension = "5000";
+        /**
+         * Ask FreeSWITCH to answer the call via ESL when it was not already
+         * answered by the dialplan (uuid_answer), then play the audio.
+         */
+        private boolean autoAnswer = true;
+        /**
+         * Audio file for inbound calls. Blank means: use
+         * {@code freeswitch.audio.default-file}.
+         */
+        private String audioFile = "";
+
+        public String getExtension() { return extension; }
+        public void setExtension(String extension) { this.extension = extension; }
+        public boolean isAutoAnswer() { return autoAnswer; }
+        public void setAutoAnswer(boolean autoAnswer) { this.autoAnswer = autoAnswer; }
+        public String getAudioFile() { return audioFile; }
+        public void setAudioFile(String audioFile) { this.audioFile = audioFile; }
     }
 }

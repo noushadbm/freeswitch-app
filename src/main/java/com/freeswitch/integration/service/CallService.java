@@ -1,5 +1,6 @@
 package com.freeswitch.integration.service;
 
+import com.freeswitch.integration.config.FreeswitchProperties;
 import com.freeswitch.integration.esl.EslClient;
 import com.freeswitch.integration.event.CallEvent;
 import com.freeswitch.integration.event.CallEventType;
@@ -10,9 +11,14 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
+import java.util.Arrays;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
 /**
  * Service to manage calls via FreeSWITCH ESL
@@ -26,12 +32,19 @@ public class CallService {
     private final String defaultAudioFile;
     private final String defaultCallerIdName;
     private final String defaultCallerIdNumber;
-    
-    // Track active calls and their states
+    private final boolean inboundAutoAnswer;
+    private final String inboundAudioFile;
+    private final Set<String> inboundExtensions;
+
+    // Track active outbound (API initiated) calls and their states
     private final Map<String, CallState> activeCalls = new ConcurrentHashMap<>();
+
+    // Track calls dialed IN by a softphone (e.g. Zoiper)
+    private final Map<String, InboundCall> inboundCalls = new ConcurrentHashMap<>();
 
     @Autowired
     public CallService(EslClient eslClient,
+                       FreeswitchProperties properties,
                        @Value("${freeswitch.audio.default-file:$${sounds_dir}/en/us/callie/welcome.wav}") String defaultAudioFile,
                        @Value("${freeswitch.caller-id.name:SpringBoot}") String defaultCallerIdName,
                        @Value("${freeswitch.caller-id.number:9999}") String defaultCallerIdNumber) {
@@ -39,6 +52,23 @@ public class CallService {
         this.defaultAudioFile = defaultAudioFile;
         this.defaultCallerIdName = defaultCallerIdName;
         this.defaultCallerIdNumber = defaultCallerIdNumber;
+
+        FreeswitchProperties.Inbound inbound = properties.getInbound();
+        this.inboundAutoAnswer = inbound.isAutoAnswer();
+        this.inboundAudioFile = (inbound.getAudioFile() == null || inbound.getAudioFile().isBlank())
+                ? defaultAudioFile
+                : inbound.getAudioFile();
+        this.inboundExtensions = parseInboundExtensions(inbound.getExtension());
+    }
+
+    private static Set<String> parseInboundExtensions(String value) {
+        if (value == null || value.isBlank()) {
+            return Set.of();
+        }
+        return Arrays.stream(value.split(","))
+                .map(String::trim)
+                .filter(entry -> !entry.isEmpty())
+                .collect(Collectors.toUnmodifiableSet());
     }
 
     @PostConstruct
@@ -158,6 +188,13 @@ public class CallService {
     }
 
     /**
+     * Get all calls that were dialed in from a softphone and are still active
+     */
+    public Map<String, InboundCall> getInboundCalls() {
+        return new ConcurrentHashMap<>(inboundCalls);
+    }
+
+    /**
      * Handle incoming call events from FreeSWITCH
      */
     private void handleCallEvent(CallEvent event) {
@@ -169,9 +206,14 @@ public class CallService {
             return;
         }
 
+        String direction = event.getHeader("Call-Direction");
+        boolean inbound = "inbound".equalsIgnoreCase(direction);
+
         // Only log hangup once per tracked call; other legs (B-leg, loopback,
         // etc.) would otherwise produce duplicate HANGUP lines.
-        if (eventType == CallEventType.HANGUP && !activeCalls.containsKey(uuid)) {
+        if (eventType == CallEventType.HANGUP
+                && !activeCalls.containsKey(uuid)
+                && !inboundCalls.containsKey(uuid)) {
             log.debug("Ignoring HANGUP for untracked channel {}", uuid);
             return;
         }
@@ -180,7 +222,14 @@ public class CallService {
         log.info("UUID: {}", uuid);
         log.info("Event: {} ({})", eventType, eventType.getDescription());
         log.info("Timestamp: {}", event.getTimestamp());
-        
+        log.info("Direction: {}", direction != null ? direction : "unknown");
+        if (inbound) {
+            log.info("Incoming: {} <{}> -> extension {}",
+                    event.getHeader("Caller-Caller-ID-Name"),
+                    event.getHeader("Caller-Caller-ID-Number"),
+                    event.getHeader("Caller-Destination-Number"));
+        }
+
         // Print specific event details
         switch (eventType) {
             case CHANNEL_CREATE:
@@ -199,8 +248,12 @@ public class CallService {
                 log.info("  -> Early media received");
                 break;
             case ANSWERED:
-                log.info("  -> CALL CONNECTED! Target answered");
-                log.info("  -> Caller: {} <{}>", event.getHeader("Caller-Caller-ID-Name"), event.getCallerIdNumber());
+                if (inbound) {
+                    log.info("  -> INCOMING CALL ANSWERED");
+                } else {
+                    log.info("  -> CALL CONNECTED! Target answered");
+                    log.info("  -> Caller: {} <{}>", event.getHeader("Caller-Caller-ID-Name"), event.getCallerIdNumber());
+                }
                 break;
             case BRIDGED:
                 log.info("  -> Call bridged with {}", event.getHeader("Bridge-UUID"));
@@ -215,8 +268,14 @@ public class CallService {
             default:
                 log.info("  -> Other event: {}", eventType);
         }
-        
+
         log.info("==================");
+
+        // Handle calls dialed IN from a softphone (e.g. Zoiper) separately from
+        // the API-initiated calls tracked in activeCalls.
+        if (inbound) {
+            handleInboundCallEvent(event);
+        }
 
         // Update call state
         CallState callState = activeCalls.get(uuid);
@@ -241,6 +300,140 @@ public class CallService {
                 log.info("Call {} removed from active calls", uuid);
             }
         }
+    }
+
+    /**
+     * Track an inbound (softphone -> FreeSWITCH) call and play the configured
+     * audio once the call is answered.
+     */
+    private void handleInboundCallEvent(CallEvent event) {
+        String uuid = event.getCallUuid();
+        CallEventType eventType = event.getEventType();
+
+        InboundCall call = inboundCalls.get(uuid);
+        if (call == null && eventType != CallEventType.HANGUP) {
+            // Only handle the extensions configured for the app; other inbound
+            // calls (extension to extension) are logged but left alone.
+            if (!isInboundTarget(event.getHeader("Caller-Destination-Number"))) {
+                log.debug("Ignoring inbound call to {} (not a configured inbound extension)",
+                        event.getHeader("Caller-Destination-Number"));
+                return;
+            }
+            call = registerInboundCall(event);
+        }
+        if (call == null) {
+            return;
+        }
+
+        switch (eventType) {
+            case CHANNEL_CREATE, RINGING, PROGRESS, PROGRESS_MEDIA -> maybeAutoAnswer(call);
+            case ANSWERED -> {
+                call.setAnswered(true);
+                playInboundAudio(call);
+            }
+            case HANGUP -> {
+                inboundCalls.remove(uuid);
+                log.info("Incoming call {} ended (cause: {})", uuid, event.getHangupCause());
+            }
+            default -> {
+                // Nothing to do for bridged/unbridged events on the inbound leg.
+            }
+        }
+    }
+
+    private InboundCall registerInboundCall(CallEvent event) {
+        String callerName = event.getHeader("Caller-Caller-ID-Name");
+        String callerNumber = event.getHeader("Caller-Caller-ID-Number");
+        String destination = event.getHeader("Caller-Destination-Number");
+
+        InboundCall call = new InboundCall(
+                event.getCallUuid(),
+                callerNumber,
+                callerName,
+                destination,
+                inboundAudioFile);
+        inboundCalls.put(call.getCallUuid(), call);
+
+        log.info("### INCOMING CALL RECEIVED ###");
+        log.info("Caller: {} <{}>", callerName, callerNumber);
+        log.info("Dialed extension: {}", destination);
+        log.info("Channel: {}", event.getHeader("Channel-Name"));
+        log.info("Context: {}", event.getHeader("Caller-Context"));
+        log.info("UUID: {}", call.getCallUuid());
+        log.info("Auto-answer enabled for this call: {}", shouldAutoAnswer(destination));
+        log.info("Audio to play: {}", call.getAudioFile());
+        log.info("###############################");
+        log.debug("Raw inbound event:\n{}", event.getRawEventData());
+
+        return call;
+    }
+
+    /**
+     * Answer the inbound call through ESL if it is not answered already. The
+     * audio itself is started from the CHANNEL_ANSWER event.
+     */
+    private void maybeAutoAnswer(InboundCall call) {
+        if (!shouldAutoAnswer(call.getDestinationNumber()) || call.isAnswered()) {
+            return;
+        }
+        if (call.answerAttempts() >= 3 || !call.answerInFlight().compareAndSet(false, true)) {
+            return;
+        }
+
+        log.info("Auto-answering incoming call {} (attempt {})",
+                call.getCallUuid(), call.incrementAnswerAttempts());
+
+        eslClient.answerCall(call.getCallUuid())
+                .thenAccept(success -> {
+                    call.answerInFlight().set(false);
+                    if (success) {
+                        call.setAnswered(true);
+                        log.info("Incoming call {} answered by the application", call.getCallUuid());
+                    } else {
+                        log.warn("Could not answer incoming call {} yet; will retry on next event",
+                                call.getCallUuid());
+                    }
+                })
+                .exceptionally(ex -> {
+                    call.answerInFlight().set(false);
+                    log.warn("Error answering incoming call {}: {}", call.getCallUuid(), ex.getMessage());
+                    return null;
+                });
+    }
+
+    private void playInboundAudio(InboundCall call) {
+        if (!call.audioStarted().compareAndSet(false, true)) {
+            return;
+        }
+
+        log.info("Incoming call {} answered, playing audio: {}",
+                call.getCallUuid(), call.getAudioFile());
+
+        eslClient.playAudio(call.getCallUuid(), call.getAudioFile())
+                .thenAccept(success -> {
+                    if (success) {
+                        log.info("Audio playback started for incoming call {}", call.getCallUuid());
+                    } else {
+                        log.error("Failed to play audio to incoming call {}", call.getCallUuid());
+                    }
+                })
+                .exceptionally(ex -> {
+                    log.error("Error playing audio to incoming call {}: {}",
+                            call.getCallUuid(), ex.getMessage());
+                    return null;
+                });
+    }
+
+    private boolean isInboundTarget(String destinationNumber) {
+        // No extensions configured -> treat every inbound call as ours.
+        if (inboundExtensions.isEmpty()) {
+            return true;
+        }
+        return destinationNumber != null && inboundExtensions.contains(destinationNumber);
+    }
+
+    private boolean shouldAutoAnswer(String destinationNumber) {
+        return inboundAutoAnswer && isInboundTarget(destinationNumber);
     }
 
     // Call status enum
@@ -284,6 +477,55 @@ public class CallService {
         @Override
         public String toString() {
             return "CallResult{uuid=" + callUuid + ", status=" + status + ", message='" + message + "'}";
+        }
+    }
+
+    /**
+     * State of a call dialed IN by a softphone (e.g. Zoiper -> extension).
+     */
+    public static class InboundCall {
+        private final String callUuid;
+        private final String callerIdNumber;
+        private final String callerIdName;
+        private final String destinationNumber;
+        private final String audioFile;
+        private final long startTime = System.currentTimeMillis();
+        private final AtomicBoolean answerInFlight = new AtomicBoolean(false);
+        private final AtomicInteger answerAttempts = new AtomicInteger(0);
+        private final AtomicBoolean audioStarted = new AtomicBoolean(false);
+        private volatile boolean answered = false;
+
+        public InboundCall(String callUuid, String callerIdNumber, String callerIdName,
+                           String destinationNumber, String audioFile) {
+            this.callUuid = callUuid;
+            this.callerIdNumber = callerIdNumber;
+            this.callerIdName = callerIdName;
+            this.destinationNumber = destinationNumber;
+            this.audioFile = audioFile;
+        }
+
+        // Getters below are also used for the JSON representation of the API.
+        public String getCallUuid() { return callUuid; }
+        public String getCallerIdNumber() { return callerIdNumber; }
+        public String getCallerIdName() { return callerIdName; }
+        public String getDestinationNumber() { return destinationNumber; }
+        public String getAudioFile() { return audioFile; }
+        public boolean isAnswered() { return answered; }
+        public void setAnswered(boolean answered) { this.answered = answered; }
+        public long getStartTime() { return startTime; }
+        public long getDuration() { return System.currentTimeMillis() - startTime; }
+
+        // Internal helpers (not serialized as JSON).
+        AtomicBoolean answerInFlight() { return answerInFlight; }
+        AtomicBoolean audioStarted() { return audioStarted; }
+        int answerAttempts() { return answerAttempts.get(); }
+        int incrementAnswerAttempts() { return answerAttempts.incrementAndGet(); }
+
+        @Override
+        public String toString() {
+            return "InboundCall{uuid=" + callUuid + ", from=" + callerIdNumber
+                    + ", to=" + destinationNumber + ", answered=" + answered
+                    + ", duration=" + getDuration() + "ms}";
         }
     }
 

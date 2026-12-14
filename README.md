@@ -127,7 +127,59 @@ Supported formats: **WAV (PCMU/PCMA, 8kHz, mono)** - native to FreeSWITCH, no tr
 FreeSWITCH ships many usable files, e.g.
 `/usr/share/freeswitch/sounds/en/us/callie/ivr/8000/ivr-welcome_to_freeswitch.wav`.
 
-### 5. Restart FreeSWITCH
+### 5. Route the Inbound Extension (Zoiper -> App)
+
+The app listens for calls coming **in** from a softphone (e.g. Zoiper) to one
+or more extensions and plays the configured audio. By default the app expects
+extension **5000**.
+
+Add a dialplan file on the FreeSWITCH server so calls to `5000` are answered
+and parked (the app then plays the audio through ESL):
+
+`/etc/freeswitch/dialplan/default/05_springboot_inbound.xml` (Debian/apt) or
+`/usr/local/freeswitch/conf/dialplan/default/05_springboot_inbound.xml`
+(source build):
+
+```xml
+<include>
+  <extension name="springboot_inbound">
+    <condition field="destination_number" expression="^5000$">
+      <action application="answer"/>
+      <action application="park"/>
+    </condition>
+  </extension>
+</include>
+```
+
+Then reload the dialplan:
+
+```bash
+fs_cli -x "reloadxml"
+# verify the extension is loaded:
+fs_cli -x "xml_locate dialplan" | grep -A4 -i springboot_inbound
+```
+
+> The file must live **inside** `dialplan/default/` (the `default.xml`
+> configuration includes `default/*.xml`). A file left in `/root`, in
+> `/etc/freeswitch/dialplan/` itself, or in another directory is never loaded.
+> Confirm the config root with `fs_cli -x "global_getvar conf_dir"` (usually
+> `/etc/freeswitch` on Debian/apt, `/usr/local/freeswitch/conf` on source builds).
+
+> `answer` makes sure the call is connected before the app broadcasts the audio
+> (so the `CHANNEL_ANSWER` event fires). `park` keeps the call alive with no
+> other endpoint required. If you leave out `answer`, the app can answer it via
+> `freeswitch.inbound.auto-answer=true` (it sends `uuid_answer`).
+>
+> To handle several extensions, use a regex such as `^(5000|5001)$` and set
+> `freeswitch.inbound.extension=5000,5001`. Leave `freeswitch.inbound.extension`
+> blank to have the app handle **every** inbound call.
+>
+> If you prefer calling an existing registered extension (e.g. `1001`) instead
+> of a dedicated one, set `freeswitch.inbound.extension=1001` and
+> `freeswitch.inbound.auto-answer=false`. The app logs the call and plays the
+> audio to the caller once that extension is answered.
+
+### 6. Restart FreeSWITCH
 
 ```bash
 sudo systemctl restart freeswitch
@@ -156,6 +208,11 @@ freeswitch.caller-id.number=9999
 
 # Audio Configuration (path ON THE FREESWITCH SERVER)
 freeswitch.audio.default-file=/usr/share/freeswitch/sounds/en/us/callie/ivr/8000/ivr-welcome_to_freeswitch.wav
+
+# Inbound calls (softphone such as Zoiper dials an extension on FreeSWITCH)
+freeswitch.inbound.extension=5000             # destination extension(s), comma separated
+freeswitch.inbound.auto-answer=true           # answer via ESL if the dialplan did not
+freeswitch.inbound.audio-file=                # blank = use freeswitch.audio.default-file
 ```
 
 ## Building and Running
@@ -215,6 +272,27 @@ curl "http://localhost:8080/api/calls/a1b2c3d4-e5f6-7890-abcd-ef1234567890"
 curl "http://localhost:8080/api/calls"
 ```
 
+### Get Active Inbound Calls
+```bash
+curl "http://localhost:8080/api/calls/inbound"
+```
+Shows calls that a softphone dialed in to the app's configured inbound
+extension(s), e.g.:
+```json
+{
+  "5f0c...": {
+    "callUuid": "5f0c...",
+    "callerIdNumber": "1001",
+    "callerIdName": "Zoiper",
+    "destinationNumber": "5000",
+    "audioFile": "/usr/share/freeswitch/sounds/en/us/callie/ivr/8000/ivr-welcome_to_freeswitch.wav",
+    "answered": true,
+    "startTime": 1734200000000,
+    "duration": 4200
+  }
+}
+```
+
 ### Health Check
 ```bash
 curl "http://localhost:8080/api/calls/health"
@@ -226,7 +304,22 @@ curl "http://localhost:8080/api/calls/esl/status"
 # {"connected":true,"status":"CONNECTED","timestamp":...}
 ```
 
-### Call Flow
+### Inbound Call Flow (Zoiper -> extension)
+
+1. A softphone (e.g. Zoiper mobile) dials the inbound extension (default
+   `5000`). FreeSWITCH matches the dialplan entry and executes `answer` +
+   `park`.
+2. The app receives `CHANNEL_CREATE` / `CHANNEL_ANSWER` events over ESL and
+   logs an `INCOMING CALL RECEIVED` banner with caller ID, dialed extension,
+   channel name and UUID.
+3. On `CHANNEL_ANSWER` (or as a fallback via `uuid_answer` when auto-answer is
+   enabled), the app runs
+   `api uuid_broadcast <uuid> <audio-file> aleg`, using
+   `freeswitch.inbound.audio-file` or `freeswitch.audio.default-file` — the same
+   audio used by the API-initiated flow.
+4. `CHANNEL_HANGUP` removes the call from the inbound call list.
+
+### Outbound Call Flow (API -> extension)
 
 1. The app looks up the user's current **registered contact** with
    `api sofia_contact <ext>@<domain>` and originates `bgapi originate` to that
@@ -245,7 +338,41 @@ curl "http://localhost:8080/api/calls/esl/status"
 
 ## Event Logging
 
-The application logs all call events to console:
+The application logs all call events to console. An incoming call from Zoiper
+looks like this:
+
+```
+=== CALL EVENT ===
+UUID: 5f0c1c2e-...
+Event: CHANNEL_CREATE (Channel Created)
+Timestamp: 2026-12-14T09:15:01Z
+Direction: inbound
+Incoming: Zoiper <1001> -> extension 5000
+  -> Channel created for call
+==================
+### INCOMING CALL RECEIVED ###
+Caller: Zoiper <1001>
+Dialed extension: 5000
+Channel: sofia/internal/1001@192.168.0.108:5060
+Context: default
+UUID: 5f0c1c2e-...
+Auto-answer enabled for this call: true
+Audio to play: .../ivr/8000/ivr-welcome_to_freeswitch.wav
+###############################
+
+=== CALL EVENT ===
+UUID: 5f0c1c2e-...
+Event: ANSWERED (Call Answered/Connected)
+Timestamp: 2026-12-14T09:15:01Z
+Direction: inbound
+Incoming: Zoiper <1001> -> extension 5000
+  -> INCOMING CALL ANSWERED
+==================
+Incoming call 5f0c1c2e-... answered, playing audio: .../ivr-welcome_to_freeswitch.wav
+Audio playback started for incoming call 5f0c1c2e-...
+```
+
+And an API-initiated call:
 
 ```
 === CALL EVENT ===
@@ -320,6 +447,22 @@ fs_cli -x "sofia_contact 1001@192.168.0.108"
   `fs_cli -x "global_getvar sounds_dir"`
 - Check RTP ports are open (16384-32768); check codecs with `show channels`.
 - Check FreeSWITCH logs: `/var/log/freeswitch/freeswitch.log` (Debian).
+
+### Incoming call rings forever / no audio after dialing 5000
+- Confirm the dialplan entry is loaded:
+  `fs_cli -x "xml_locate dialplan" | grep -A4 -i springboot_inbound`
+  (note: `show dialplan` only lists dialplan modules, not extensions)
+- Make sure the destination number matches
+  `freeswitch.inbound.extension` (default `5000`). Calls to other extensions are
+  logged but not handled.
+- Check the app logs for `### INCOMING CALL RECEIVED ###`. If it never appears,
+  the app is not receiving events: verify `/api/calls/esl/status` is
+  `CONNECTED` and the ESL ACL allows your app host.
+- Confirm the audio file exists on the FreeSWITCH server and is readable by the
+  `freeswitch` user:
+  `fs_cli -x "file_exists <audio-file>"` or `ls -l <audio-file>`.
+- Test playback manually while the call is parked:
+  `fs_cli -x "uuid_broadcast <uuid> <audio-file> aleg"`.
 
 ### `NO_USER_RESPONSE` / `USER_BUSY`
 - The phone received the INVITE but did not answer (or is busy/DND). Confirm the

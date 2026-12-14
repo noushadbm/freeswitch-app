@@ -67,6 +67,11 @@ public class CallController {
             .thenApply(result -> ResponseEntity.ok(result));
     }
 
+    @GetMapping("/inbound")
+    public ResponseEntity<Map<String, CallService.InboundCall>> getInboundCalls() {
+        return ResponseEntity.ok(callService.getInboundCalls());
+    }
+
     @GetMapping("/{uuid}")
     public ResponseEntity<CallService.CallState> getCallState(
             @PathVariable String uuid) {
